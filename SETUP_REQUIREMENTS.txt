@@ -1,0 +1,251 @@
+# GCP Project Setup Requirements
+
+This document outlines what you need to gather and configure to run the Global Logistics Supply Chain Pipeline.
+
+---
+
+## 1. GCP Project
+
+### Required Resources
+
+| Resource | Type | Purpose |
+|----------|------|---------|
+| **GCP Project** | Create | Your project ID (e.g., `supply-chain-pipeline-dev`) |
+| **Billing Account** | Link | Required for any GCP resources (Free Trial works) |
+| **APIs Enabled** | Enable | See list below |
+
+### APIs to Enable
+
+```bash
+# Required APIs (enable via Console or gcloud)
+gcloud services enable \
+  pubsub.googleapis.com \
+  bigquery.googleapis.com \
+  storage-api.googleapis.com \
+  compute.googleapis.com \
+  dataproc.googleapis.com \
+  logging.googleapis.com \
+  cloudfunctions.googleapis.com \
+  run.googleapis.com
+```
+
+---
+
+## 2. Service Accounts (PoLP - Principle of Least Privilege)
+
+Create 3 separate service accounts with minimal permissions:
+
+### Service Account 1: Pipeline Operator
+**Purpose**: Daily operations, producer runs, GCS reads
+
+| Property | Value |
+|----------|-------|
+| **Account ID** | `supply-chain-pipeline` |
+| **Display Name** | Supply Chain Pipeline Operator |
+| **Description** | Main service account for pipeline operations |
+
+**Required Roles**:
+- `roles/pubsub.publisher` - Publish to topics
+- `roles/bigquery.dataEditor` - Read/write BigQuery
+- `roles/storage.objectAdmin` - GCS read/write
+- `roles/logging.logWriter` - Write logs
+
+### Service Account 2: Streaming Consumer  
+**Purpose**: PyFlink consumes from Pub/Sub, writes to BigQuery
+
+| Property | Value |
+|----------|-------|
+| **Account ID** | `supply-chain-dataflow` |
+| **Display Name** | Dataflow Streaming Service Account |
+| **Description** | Consumes from Pub/Sub, processes streams |
+
+**Required Roles**:
+- `roles/pubsub.subscriber` - Subscribe to topics
+- `roles/bigquery.dataEditor` - Write processed data
+- `roles/storage.objectAdmin` - Write to GCS Bronze
+- `roles/dataflow.worker` - Run Dataflow jobs
+
+### Service Account 3: Batch Processing
+**Purpose**: PySpark/Dataproc batch jobs
+
+| Property | Value |
+|----------|-------|
+| **Account ID** | `supply-chain-dataproc` |
+| **Display Name** | Dataproc Batch Service Account |
+| **Description** | Runs Spark batch jobs |
+
+**Required Roles**:
+- `roles/dataproc.worker` - Run Dataproc jobs
+- `roles/bigquery.dataEditor` - Read/write BigQuery  
+- `roles/storage.objectViewer` - Read GCS data
+- `roles/storage.objectAdmin` - Write analytics output
+
+---
+
+## 3. Creating Service Accounts (Step-by-Step)
+
+### Option A: Via GCP Console
+
+1. Go to **IAM & Admin** > **Service Accounts**
+2. Click **+ CREATE SERVICE ACCOUNT**
+3. Enter account details for each account above
+4. **DO NOT** grant roles here (do it in IAM step)
+5. Create key (JSON) - **save securely**
+
+### Option B: Via gcloud CLI
+
+```bash
+# Set your project
+export PROJECT_ID="your-project-id"
+
+# Create Pipeline service account
+gcloud iam service-accounts create supply-chain-pipeline \
+  --display-name="Supply Chain Pipeline Operator" \
+  --description="Main service account for pipeline operations" \
+  --project=$PROJECT_ID
+
+# Create Dataflow service account
+gcloud iam service-accounts create supply-chain-dataflow \
+  --display-name="Dataflow Streaming" \
+  --description="Consumes from Pub/Sub" \
+  --project=$PROJECT_ID
+
+# Create Dataproc service account  
+gcloud iam service-accounts create supply-chain-dataproc \
+  --display-name="Dataproc Batch" \
+  --description="Runs Spark batch jobs" \
+  --project=$PROJECT_ID
+```
+
+### Option C: Via Terraform (Automatic)
+
+The Terraform modules will create these automatically. Just set:
+```hcl
+# terraform/terraform.tfvars
+service_account_id = "supply-chain-pipeline"
+```
+
+---
+
+## 4. IAM Role Assignments
+
+### After creating service accounts, assign roles:
+
+```bash
+export PROJECT_ID="your-project-id"
+
+# Pipeline account roles
+for role in pubsub.publisher bigquery.dataEditor storage.objectAdmin logging.logWriter; do
+  gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member="serviceAccount:supply-chain-pipeline@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role="roles/$role"
+done
+
+# Dataflow account roles
+for role in pubsub.subscriber bigquery.dataEditor storage.objectAdmin dataflow.worker; do
+  gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member="serviceAccount:supply-chain-dataflow@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role="roles/$role"
+done
+
+# Dataproc account roles
+for role in dataproc.worker bigquery.dataEditor storage.objectViewer storage.objectAdmin; do
+  gcloud projects add-iam-policy-binding $PROJECT_ID \
+    --member="serviceAccount:supply-chain-dataproc@${PROJECT_ID}.iam.gserviceaccount.com" \
+    --role="roles/$role"
+done
+```
+
+---
+
+## 5. Authentication Setup
+
+### For Local Development
+
+**Option A: Application Default Credentials (ADC)**
+```bash
+# Login (uses your personal account)
+gcloud auth application-default login
+
+# Or use service account key
+export GOOGLE_APPLICATION_CREDENTIALS="/path/to/service-account.json"
+```
+
+**Option B: Service Account Key**
+```bash
+# Download key from Console: IAM > Service Accounts > Keys > Add Key
+export GOOGLE_APPLICATION_CREDENTIALS="~/Downloads/supply-chain-pipeline-key.json"
+```
+
+### For Cloud Deployment
+
+The service accounts above will have their own identities - no key files needed.
+
+---
+
+## 6. Terraform Variables
+
+Create `terraform/terraform.tfvars`:
+
+```hcl
+# Required
+project_id       = "your-gcp-project-id"
+region           = "us-central1"
+zone             = "us-central1-a"
+environment     = "dev"
+
+# Optional - defaults work
+dataset_name     = "supply_chain"
+bucket_prefix    = "supply-chain"
+dataproc_cluster_name = "supply-chain-cluster"
+```
+
+---
+
+## 7. Quick Start Checklist
+
+- [ ] Create GCP Project
+- [ ] Enable required APIs
+- [ ] Create 3 service accounts (PoLP)
+- [ ] Assign IAM roles to each
+- [ ] Download service account keys (for local dev)
+- [ ] Set environment variables
+- [ ] Run `terraform apply`
+- [ ] Deploy producers
+- [ ] Run Flink consumer
+
+---
+
+## 8. Environment Variables Summary
+
+```bash
+# Required for all components
+export GCP_PROJECT="your-project-id"
+export GOOGLE_APPLICATION_CREDENTIALS="/path/to/key.json"
+
+# Optional - defaults provided
+export BQ_DATASET="supply_chain"
+export GCS_BUCKET="supply-chain-dev-bucket"
+```
+
+---
+
+## Cost Notes (Free Tier)
+
+| Resource | Free Allocation | Notes |
+|----------|-----------------|-------|
+| Pub/Sub | 10GB/month | Minimal (~1MB/day) |
+| BigQuery | 1TB query/month | Partitioned queries |
+| GCS | 5GB | Lifecycle policies |
+| Cloud Logging | 5GB/day | Structured JSON |
+| Dataflow | First 250K vCPU-seconds | Free tier included |
+
+**Estimated Monthly Cost**: ~$5-15/month (Dataflow/Cloud Run)
+
+---
+
+## Support
+
+- GCP Free Tier: https://cloud.google.com/free/
+- Terraform Provider: https://registry.terraform.io/providers/hashicorp/google
+- Pub/Sub Docs: https://cloud.google.com/pubsub/docs
