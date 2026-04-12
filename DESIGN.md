@@ -465,6 +465,321 @@ export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account.json
 
 ---
 
-*Generated: April 2026*
-*Project: Global Logistics Supply Chain Pipeline*
-*Stack: Terraform, GCP, GCS, BigQuery, Kestra, PySpark, PyFlink, Bruin, Streamlit*
+## Phase 11: Enterprise Refactoring (Decoupled Architecture)
+
+### The Problem with Happy Path Ingestion
+
+The original design had a critical flaw: **tight coupling**.
+```
+OpenSky API → PyFlink (direct HTTP poll) → If Flink fails, data is LOST
+```
+
+This "Happy Path" design fails when:
+- PyFlink crashes → API data is not buffered
+- Network issues → Data loss during retry
+- Backpressure → API rate limits hit
+- No visibility → Unknown data quality
+
+### The Solution: Pub/Sub Buffer + Producer Pattern
+
+**New Architecture**:
+```
+OpenSky API → Producer (poll every 5 min) → Pub/Sub Topic (buffered)
+                                                      ↓
+Flink Consumer (at its own pace) → Validated → GCS Bronze
+                                                      ↓
+                                              Dead Letter Queue
+```
+
+**Why This Works**:
+1. **Decoupled**: Producer and consumer operate independently
+2. **Buffered**: Data persists in Pub/Sub if consumer fails
+3. **Replayable**: Unacked messages can be replayed
+4. **Scalable**: Multiple producers/consumers possible
+5. **Observable**: Structured logging tracks every step
+
+---
+
+## Phase 12: Infrastructure Updates (Pub/Sub)
+
+### New Terraform Module: pubsub
+
+| Resource | Configuration |
+|----------|----------------|
+| Topics | flights, weather, anomalies, dead_letter |
+| Subscriptions | flights_consumer, weather_consumer, anomalies_consumer |
+| Retention | 24h (flights), 7 days (weather/anomalies) |
+
+### Topic Design
+
+| Topic | Purpose | Retention | Rate |
+|-------|---------|-----------|------|
+| `flights` | Raw OpenSky data | 24h | ~5MB/poll |
+| `weather` | Open-Meteo data | 7 days | ~1MB/day |
+| `anomalies` | Detected alerts | 7 days | Minimal |
+| `dead_letter` | Failed messages | 5 days | Errors only |
+
+### Free Tier Compliance
+
+| Resource | Free Limit | Our Usage |
+|-----------|-----------|-----------|
+| Pub/Sub | 10GB/month | ~1-5MB/day (well under) |
+| Topics | Unlimited | 4 topics |
+| Subscriptions | Unlimited | 3 subscriptions |
+
+---
+
+## Phase 13: Producer Implementation
+
+### OpenSky Producer
+
+**Responsibilities**:
+1. Poll OpenSky API every 5 minutes
+2. Validate records with Pydantic
+3. Publish to `flights` topic
+4. Dead-letter invalid records
+5. Log structured metrics
+
+**Code Pattern**:
+```python
+def run_producer(interval_seconds=300):
+    while running:
+        result = fetch_opensky_data()
+        validation_result = validate_flight_records(result["data"])
+        
+        # Publish valid
+        for record in validation_result.records:
+            publisher.publish(topic_path, message)
+        
+        # Log metrics
+        logger.log_latency("fetch", start_time, len(records))
+        logger.log_api_success("fetch", success_count, total_count)
+```
+
+### Weather Producer
+
+**Responsibilities**:
+1. Poll Open-Meteo for 10 major logistics hubs
+2. Daily fetch (historical, 7-day lookback)
+3. Validate and publish to `weather` topic
+
+---
+
+## Phase 14: Schema Validation
+
+### Pydantic Models
+
+**OpenSkyFlight Schema**:
+```python
+class OpenSkyFlight(BaseModel):
+    icao24: str = Field(min_length=6, max_length=6)
+    callsign: Optional[str] = Field(max_length=10)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    departure_airport: Optional[str] = Field(max_length=4)
+    arrival_airport: Optional[str] = Field(max_length=4)
+    ingestion_timestamp: str
+```
+
+**Validation Workflow**:
+```
+Raw Record → Pydantic Validation → Valid? 
+                                              ↓
+                              Yes           No
+                               ↓          ↓
+                         Publish    Dead Letter + Log Error
+```
+
+### Why Pydantic Over Great Expectations?
+
+- **Lightweight**: No external dependencies
+- **Fast**: Pure Python, no JVM
+- **Embedded**: Schema lives with code
+- **Sufficient**: We validate at ingestion, not transformation
+
+---
+
+## Phase 15: Observability (Structured Logging)
+
+### Metrics Tracked
+
+| Metric | Purpose | Log Field |
+|--------|---------|----------|
+| `record_latency` | Time from API to Pub/Sub | `metrics.latency_ms` |
+| `api_success_rate` | % successful API calls | `metrics.api_success_rate` |
+| `valid_count` | Validated records | `metrics.valid_count` |
+| `error_count` | Validation errors | `metrics.error_count` |
+
+### Cloud Logging Structure
+
+```json
+{
+  "timestamp": "2026-04-12T10:00:00Z",
+  "severity": "INFO",
+  "component": "open_sky_producer",
+  "operation": "fetch_flights",
+  "message": "Completed fetch_flights",
+  "metrics": {
+    "latency_ms": 2500.0,
+    "api_success_rate": 0.98,
+    "record_count": 150
+  }
+}
+```
+
+### Why Structured Logging?
+
+1. **Queryable**: Filter by component, operation, severity
+2. **Alertable**: Metrics can trigger Cloud Monitoring alerts
+3. **Debuggable**: Trace ID correlates across services
+4. **Billable**: More efficient than unstructured logs
+
+---
+
+## Phase 16: Service Account Architecture (PoLP)
+
+### Three-Tier Identity
+
+| Account | Purpose | Roles |
+|--------|---------|-------|
+| `supply-chain-pipeline` | Producer runs | pubsub.publisher, bigquery.dataEditor, storage.objectAdmin |
+| `supply-chain-dataflow` | PyFlink streaming | pubsub.subscriber, bigquery.dataEditor, dataflow.worker |
+| `supply-chain-dataproc` | PySpark batch | dataproc.worker, bigquery.dataEditor, storage.objectAdmin |
+
+### Why Separate Accounts?
+
+1. **Least Privilege**: Each job has only needed permissions
+2. **Fault Isolation**: Compromised account = limited damage
+3. **Audit Trail**: Identity visible in logs
+4. **Rotation**: Can rotate keys independently
+
+---
+
+## Phase 17: Updated Data Flow
+
+### Architecture Diagram (v2)
+
+```
+┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+│   OpenSky   │────▶│  Producer   │────▶│  Pub/Sub   │
+│   (Free)   │     │ (Python)    │     │  (Buffer)  │
+└─────────────┘     └─────────────┘     └─────────────┘
+                                            │
+                                            ▼
+                                  ┌─────────────────┐
+                                  │ Dead Letter Queue │
+                                  │  (Invalid msgs)  │
+                                  └─────────────────┘
+                                            │
+                                            ▼
+                    ┌─────────────┐     ┌─────────────┐
+                    │  PyFlink    │────▶│    GCS      │
+                    │  Consumer  │     │   Bronze    │
+                    └─────────────┘     └─────────────┘
+```
+
+### Flow Sequence
+
+1. **Producer**: Poll OpenSky → Validate → Publish to `flights` topic
+2. **Pub/Sub**: Buffer (24h retention)
+3. **Consumer**: Pull from subscription → Enrich → Detect anomalies
+4. **Output**: Write to GCS Bronze + BigQuery Silver
+5. **Dead Letter**: Invalid records captured separately
+
+---
+
+## Phase 18: Files Added/Modified
+
+### New Files (Enterprise Features)
+
+```
+common/
+├── __init__.py                    # Module exports
+├── logging_config.py              # Structured JSON logging
+└── validator.py                 # Pydantic schemas
+
+producer/
+├── open_sky_producer.py            # OpenSky → Pub/Sub
+├── weather_producer.py         # Open-Meteo → Pub/Sub
+└── requirements.txt           # Dependencies
+
+terraform/modules/pubsub/
+├── main.tf                    # Topic/sub resources
+├── variables.tf               # Configuration
+└── outputs.tf                # Outputs
+```
+
+### Modified Files
+
+```
+flink/jobs/anomaly_detector.py  # Refactored to consume from Pub/Sub
+terraform/main.tf             # Added pubsub module call
+```
+
+---
+
+## Phase 19: Reliability Improvements
+
+### What Was Fixed
+
+| Issue | Happy Path | Enterprise (v2) |
+|-------|------------|-----------------|
+| Data Loss on Failure | LOST | Buffered in Pub/Sub |
+| No Validation | Blind trust | Pydantic validation |
+| No Visibility | Guess | Structured logging |
+| Tight Coupling | Direct poll | Decoupled via topic |
+| Single Point | API direct | Buffered + replayable |
+
+### New Capabilities
+
+1. **Exactly-Once**: Checkpointed Flink state
+2. **Replay**: Pull from checkpoint or dead letter
+3. **Validation**: Invalid records don't pollute pipeline
+4. **Monitoring**: Latency and success rate tracked
+5. **Isolation**: Producer failure ≠ consumer failure
+
+---
+
+## Appendix: Quick Reference
+
+### File Count by Feature
+
+| Feature | Files | LOC |
+|---------|-------|-----|
+| Terraform (v2) | 23 | ~900 |
+| Producers | 2 | ~400 |
+| Validation | 1 | ~200 |
+| Logging | 1 | ~150 |
+| **New Total** | **~27** | **~1,650** |
+
+### Commands (v2)
+
+```bash
+# Deploy infrastructure (includes Pub/Sub)
+cd terraform && terraform apply
+
+# Run producer (local or Cloud Function)
+python producer/open_sky_producer.py --project_id $PROJECT --interval 300
+
+# Run Flink consumer
+pyflink run flink/jobs/anomaly_detector.py \
+  --project_id $PROJECT \
+  --subscription flights_consumer \
+  --mode production
+```
+
+### Environment Variables (v2)
+
+```bash
+export GCP_PROJECT=your-project-id
+export GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json
+export BQ_DATASET=supply_chain
+# No longer need direct API access - uses service account!
+```
+
+---
+
+*Generated: April 2026 (Updated)*
+*Project: Global Logistics Supply Chain Pipeline (v2)*
+*Stack: Terraform, GCP, Pub/Sub, GCS, BigQuery, PyFlink, PySpark, Bruin, Streamlit*
+*Key Update: Decoupled architecture with Pub/Sub buffer & observability*
