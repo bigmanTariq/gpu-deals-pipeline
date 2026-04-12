@@ -1,619 +1,588 @@
-# Learning Data Engineering: Real-World Pipeline
+# Learning Data Engineering: From Zero to Pipeline
 
-## A Beginner's Guide to Building Production Data Systems
+## A Beginner's Guide Following the Fundamentals of Data Engineering
 
 ---
 
 ## How to Use This Guide
 
-This is NOT a typical technical documentation. This is a **learning book**.
+This guide teaches data engineering using the same framework as the book **"Fundamentals of Data Engineering"** by Joe Reis & Matt Housley.
 
-**Our promise:** By the end, you'll explain this pipeline to your grandmother.
-
-**Your job:** 
-- Read sequentially (don't skip)
-- Do every quiz
-- Draw the diagrams yourself
-- If stuck, re-read
+**By the end, you'll:**
+- Draw the complete pipeline from memory
+- Explain each stage in the data lifecycle
+- Choose between ETL and ELT patterns
+- Debug common pipeline issues
 
 ---
 
 # Chapter 1: The Business Problem
 
-## Section 1.1: The $50,000 Question
+## Why Does This Pipeline Exist?
 
-**Before we write code, we answer: Why does this exist?**
+### The $50,000 Problem
 
----
+Every day, global shipping companies move millions of dollars of goods via flights and ships.
 
-### The Scenario
+**Something goes wrong:**
+- Flight cancelled due to weather
+- Ship stuck at port
+- Delivery delayed
 
-You work at a global shipping company. Customers order products from Asia → Europe → USA.
-
-Your job: Make sure deliveries arrive on time.
-
-**But sometimes things go wrong:**
-
+**Result:**
 ```
-January 15, 2024
-────────────────────────────────
 Customer: "Where's my package?"
-    │
-    ▼
-You check: "Hmm, says 'in transit' for 3 weeks..."
-    │
-    ▼
-Investigation: "Oh, flight was cancelled due to weather"
-    │
-    ▼
-Customer: "Why didn't anyone tell me?!"
-    │
-    ▼
-Customer leaves angry review → Team misses sales target 💸
+Company: "We didn't know there was a problem..."
+Customer: Angry → Leaves → Revenue lost
 ```
 
-### The Cost
+### What We Need
+
+A system that watches the supply chain 24/7 and alerts us BEFORE customers ask.
+
+> **Goal:** Detect problems early, Act proactively, Keep customers happy
+
+---
+
+# Chapter 2: The Data Engineering Lifecycle
+
+> Following the framework from "Fundamentals of Data Engineering"
 
 ```
-┌─────────────────────────────────────────────────────┐
-│          DATA PROBLEM = BUSINESS LOSS                 │
-├─────────────────────────────────────────────────────┤
-│                                                     │
-│  ❌ Late detection → Delayed response               │
-│  ❌ No warnings → Angry customers                 │
-│  ❌ Manual monitoring → Expensive team             │
-│  ❌ Lost trust → Lost revenue                     │
-│                                                     │
-│  Estimated: $50K-$500K/month for mid-size company │
-└─────────────────────────────────────────────────────┘
++============================================================+
+|          THE DATA ENGINEERING LIFECYCLE                   |
+|             (From the book)                               |
++============================================================+
+
+     +-------------+
+     |  GENERATE  |  Where does data come from?
+     | (Sources)  |
+     +-----+------+
+           |
+           v
+     +-------------+
+     |  INGEST    |  How do we get data in?
+     |            |
+     +-----+------+
+           |
+           v
+     +-------------+
+     |  STORAGE   |  Where does data live?
+     |            |
+     +-----+------+
+           |
+           v
+     +-------------+
+     | TRANSFORM  |  How do we change data?
+     |            |
+     +-----+------+
+           |
+           v
+     +-------------+
+     |  SERVE     |  How do users use it?
+     | (Output)   |
+     +-----+------+
+           |
+           v
+     +-------------+
+     | ORCHESTRATE|  How do we coordinate?
+     |            |
+     +-------------+
+```
+
+**Each chapter below covers one stage.**
+
+---
+
+# Chapter 3: GENERATE - Data Sources
+
+## Where Does Our Data Come From?
+
+### Our Three Data Sources
+
+```
++============================================================+
+|                    DATA SOURCES                          |
++============================================================+
+
+  1. OPENSKY (flights)
+     - Free API: opensky-network.org
+     - Data: ~7,000 flights every 5 minutes
+     - Fields: callsign, origin, destination, delay
+
+  2. OPEN-METEO (weather)
+     - Free API: open-meteo.com
+     - Data: Weather for 10 major ports
+     - Fields: temperature, wind, precipitation
+
+  3. MARINESIA (vessels)
+     - Free tier API: marinesia.com
+     - Data: Ship positions by MMSI
+     - Fields: position, speed, destination, ETA
+```
+
+### Quiz 3.1: Data Sources
+
+```
+Q: Why use multiple APIs instead of one?
+
+A: Each API provides different data we need:
+   - Flights: What's in the air
+   - Weather: What might delay flights
+   - Vessels: What's on the water
+   
+   Combined = complete supply chain picture
 ```
 
 ---
 
-### Quiz 1.1: What's the Problem?
+# Chapter 4: INGEST - Getting Data In
+
+## Two Patterns: ETL vs ELT
+
+> This is a KEY concept from the book
+
+### ETL: Extract-Transform-Load
 
 ```
-Before you read further, write in your own words:
+Traditional Pattern:
++---------------+               +-------------+
+|    SOURCE     |-->TRANSFORM-->| DESTINATION |
+|     API       |   (your code) |  Database  |
++---------------+               +-------------+
+1. Extract: Get data from API
+2. Transform: Change/clean data (your server)
+3. Load: Put in database
 
-"Why do we need to detect supply chain problems early?"
-
-Your answer: _____________________________________________
-                                        _____________
+Pros: Data arrives ready to use
+Cons: Slow for large data, limited by server power
 ```
 
----
-
-## Section 1.2: The Solution We Need
-
-### What would solve this?
-
-We need a system that:
-
-1. **Monitors continuously** - Not once a day, but real-time
-2. **Detects patterns** - Flight delayed? Ship stuck? Weather bad?
-3. **Alerts the right people** - Before customers ask
-4. **Shows impact** - Which shipments affected?
-
-**In one sentence:**
-
-> We need a system that watches our supply chain 24/7 and alerts us the moment something goes wrong.
-
----
-
-### The Pipeline Goal
+### ELT: Extract-Load-Transform
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                    OUR GOAL                                        │
-├─────────────────────────────────────────────────────────────────────┤
-│                                                              │
-│  INPUT                    OUTPUT                                │
-│  ──────▶   PROCESS   ─────────▶                               │
-│  Flight data ──────▶ Detect ──────▶ "Alert: NYC route delayed  │
-│  Weather data        anomalies       by 2 hours - 50 packages  │
-│  Ship data                                affected"             │
-│                                                              │
-│  WHERE: Real-time         WHAT: Actionable alert              │
-│  WHEN: Continuous        WHY: Proactive response              │
-│                                                              │
-└─────────────────────────────────────────────────────────────────────┘
+Modern Pattern:
++---------------+   +-------------+   +-------------+
+|    SOURCE     |-->| DESTINATION |-->| TRANSFORM   |
+|     API      |   |  Database   |   | (database) |
++---------------+   +-------------+   +-------------+
+1. Extract: Get data from API
+2. Load: Put raw data in database
+3. Transform: Clean using database power
+
+Pros: Fast, uses database power, can re-transform
+Cons: Raw data sits until processed
 ```
 
----
-
-# Chapter 2: Data Engineering Fundamentals
-
-## Section 2.1: What's a Data Pipeline?
-
-### Plain English Definition
-
-> A data pipeline is like a factory assembly line. 
-> Raw materials (data) come in one end → processing → finished product (insights) out the other.
-
-**Three types you must know:**
-
-| Type | When to use | Our case |
-|------|-------------|----------|
-| **Batch** | Once/day, weekly | Historical analytics |
-| **Streaming** | Real-time | Flight monitoring |
-| **Lambda** | Both combined | Our pipeline |
-
----
-
-### Quiz 2.1: Batch vs Streaming
+### Our Pipeline Uses ELT
 
 ```
-Circle the right answer:
+Why ELT?
+================
+We load to GCS (raw) -> Transform with BigQuery (powerful)
 
-1. "Check every transaction at midnight for fraud":
-   [Batch]  [Streaming]
+Can re-transform anytime!
+```
 
-2. "Detect信用卡欺诈 during purchase":
-   [Batch]  [Streaming]
+### The Ingestion Flow
 
-3. "Our pipeline monitors flights in real-time":
-   [Batch]  [Streaming]
+```
++============================================================+
+|                    INGESTION LAYER                         |
++============================================================+
 
-ANSWERS: 1-Batch, 2-Streaming, 3-Streaming
+  API --> PRODUCER --> PUBSUB --> FLINK --> GCS
+              |                                 |
+              |  (Python script)              |  (Bronze)
+              |                                |
+              |  Every 5 min                  |  Raw parquet
+              |                                |
+              +--------------------------------+
+
+  PUB/SUB = Buffer (like voicemail)
+  Why? If Flink fails, data waits safely
+```
+
+### Pub/Sub Explained
+
+> **Feynman Technique:** Pub/Sub is like a voicemail box. Caller leaves message, You check when ready. Never lose a call.
+
+```
+Without Pub/Sub:
+=================
+API: "Here's data!"
+Flink: "Busy, come back later..."
+API: "Gone!"                                DATA LOST
+
+With Pub/Sub:
+============
+API: "Here's data!" ------------> POSTBOX (saves)
+Flink: "I'll take it now..." <--------- "Your data ishere"
 ```
 
 ---
 
-## Section 2.2: Why Pub/Sub?
+# Chapter 5: STORAGE - Where Data Lives
 
-### The Problem Without It
+## The Bronze/Silver/Gold Pattern
 
-**Story time:**
-
-```
-THE "HAPPY PATH" (what beginners build)
-─────────────────────────────────────
-You: "I'll fetch data every 5 minutes"
-    │
-    ▼
-API: "Here's flight data!"    ◀──── OpenSky says
-    │
-    ▼
-You: "Cool, let's process..."
-
-[THREE DAYS LATER]
-    │
-    ▼
-You: "Why is data missing?!"
-    │
-    ▼
-Answer: Your processing was slow one day.
-        API sent data → You were busy → Data lost 💀
-```
-
-### The Solution: Buffer
+> From the book: "Different stages for different use cases"
 
 ```
-PUBSUB (what professionals use)
-─────────────────────────────────────
-API: "Here's data!"    ──▶  POSTBOX (Pub/Sub)
-                                    │
-                                    ▼ "I'll hold it safely"
-                           ┌──────────────────┐
-                           │  DATA WAITS HERE │  (up to 24 hours)
-                           └──────────────────┘
-                                    │
-                           When you're ready:
-                                    ▼
-                          "Here's your data"
-                                    │
-                                    ▼
-                          You process ✅
++============================================================+
+|                 STORAGE LAYERS                          |
++============================================================+
+
+  BRONZE (Raw)
+  +-------------------------------+
+  | Exact copy from API           |
+  | {"flight":"AA123","delay":30}|  7 years retention
+  | Raw, unfiltered               |
+  +-------------------------------+
+
+  SILVER (Cleaned)
+  +-------------------------------+
+  | Validated, typed, deduplicated|  1 year retention
+  | delay_minutes: INT = 30      |
+  | No nulls, fixed schemas      |
+  +-------------------------------+
+
+  GOLD (Business-Ready)
+  +-------------------------------+
+  | Daily aggregation by route    | 90 days retention
+  | route: NYC->LAX, avg_delay:45 |
+  | Ready for dashboard!         |
+  +-------------------------------+
 ```
 
-### Feynman Definition
+## Where We Store
 
-> Pub/Sub is like a voicemail box. Caller (API) leaves message → You (processor) check when ready. Never lose a call.
+| Layer | Technology | Format | Cost |
+|-------|------------|--------|------|
+| Bronze | GCS | Parquet | ~$0.01/GB |
+| Silver | BigQuery | Table | 1TB/month free |
+| Gold | BigQuery | Table | 1TB/month free |
 
 ---
 
-### Quiz 2.2: Why Buffer?
+# Chapter 6: TRANSFORM - Changing Data
 
-```
-Write one sentence:
+## Our Transformations
 
-"Why do we need Pub/Sub instead of calling API directly?"
+### 1. Producer Validation (Pydantic)
 
-Answer: Pub/Sub decouples data producers from consumers.
-        Producer can fail, consumer can be slow - data stays safe.
-        
-Your turn: _____________________________________________
-```
+```python
+# Before publishing to Pub/Sub
+from pydantic import BaseModel, Field
 
----
-
-## Section 2.3: The Storage Layers
-
-### Why Multiple Layers?
-
-Think of a kitchen:
-
-```
-RAW INGREDIENTS ──▶ WASH/CUT ──▶ COOK ──▶ SERVE
-     │              │          │        │
-     ▼              ▼          ▼        ▼
-   BRONZE          SILVER     GOLD    PLATE
-  (原始)          (准备)     (完成)  (上桌)
+class OpenSkyFlight(BaseModel):
+    icao24: str = Field(min_length=6, max_length=6)
+    latitude: float = Field(ge=-90, le=90)
+    delay_minutes: int = Field(ge=0, le=1440)
+    # Validates: correct types, ranges, required fields
 ```
 
-**Same for data:**
-
-| Layer | What | Example | Retention |
-|-------|------|---------|-----------|
-| **Bronze** | Raw, exactly from API | `{"flight": "AA123", "delay": 30}` | 7 years |
-| **Silver** | Cleaned, validated | Fixed types, no nulls | 1 year |
-| **Gold** | Business-ready | Daily delay rate by route | 90 days |
-
----
-
-# Chapter 3: Our Pipeline Architecture
-
-## Section 3.1: The Complete Picture
-
-### Draw This Diagram
+### 2. Flink Anomaly Detection
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│              SUPPLY CHAIN REAL-TIME PIPELINE                                 │
-└─────────────────────────────────────────────────────────────────────────────┘
-
-   ┌─────────────┐      ┌─────────────┐      ┌─────────────┐
-   │  OPENSKY    │      │  OPEN-METEO │      │ MARINESIA  │
-   │  (flights) │      │ (weather)  │      │ (vessels)  │
-   └──────┬──────┘      └──────┬──────┘      └──────┬──────┘
-         │                     │                     │
-         ▼                     ▼                     ▼
-   ┌─────────────┐      ┌─────────────┐      ┌─────────────┐
-   │   Python   │      │   Python   │      │   Python   │
-   │ Producer  │      │ Producer  │      │ Producer  │
-   └──────┬──────┘      └──────┬──────┘      └──────┬──────┘
-          │                    │                    │
-          ▼                    ▼                    ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │                      PUBSUB                              │
-   │              (Google Cloud Pub/Sub)                     │
-   │                                                        │
-   │   Topic: flights ──▶ Subscription: flights_consumer   │
-   │   Topic: weather  ──▶ Subscription: weather_consumer │
-   │   Topic: vessels  ──▶ Subscription: vessels_consumer│
-   └──────────────────────────┬────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │                    PYFLINK                              │
-   │              (Stream Processing)                        │
-   │                                                        │
-   │  - anomaly_detector.py                                 │
-   │  - data_enricher.py                                   │
-   └──────────────────────────┬────────────────────────────┘
-                               │
-                               ▼
-   ┌──────────────────────────────────────��─��────────────────┐
-   │                      GCS                                 │
-   │              (Google Cloud Storage)                    │
-   │                                                        │
-   │   gs://bucket/flights/bronze/2024-01-15/flights.parquet │
-   │   gs://bucket/weather/bronze/...                       │
-   │   gs://bucket/vessels/bronze/...                       │
-   └──────────────────────────┬────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │                    BIGQUERY                             │
-   │              (Analytics Database)                       │
-   │                                                        │
-   │   flights_silver ──▶ flights_gold ──▶ Dashboard     │
-   │   anomalies    ──▶                                  │
-   └─────────────────────────────────────────────────────────┘
-                               │
-                               ▼
-   ┌─────────────────────────────────────────────────────────┐
-   │                   DASHBOARD                           │
-   │              (Streamlit UI)                           │
-   │                                                        │
-   │   "WHY it matters" → "WHAT to do" → "BUSINESS impact"│
-   └─────────────────────────────────────────────────────────┘
-```
-
----
-
-## Section 3:2: Data Flow Walkthrough
-
-### Step 1: Data Enters (Producers)
-
-**File: `producer/open_sky_producer.py`**
-
-```
-Pseudo-code:
-─────────────────────────────────────
-while True:
-    # 1. Fetch from API
-    response = requests.get("https://opensky-network.org/api/states/all")
+For each flight:
+================
+if delay_minutes > 60:
+    anomaly = "HIGH_DELAY"
+if cancellation_rate > 0.2:
+    anomaly = "HIGH_CANCELLATION"
     
-    # 2. Validate (Pydantic)
-    validated_data = validate_flight(response)
-    
-    # 3. Publish to Pub/Sub
-    pubsub.publish(topic="flights", data=validated_data)
-    
-    # 4. Wait 5 minutes
-    sleep(300)
+-> Publish to anomalies topic
 ```
 
-**What happens:** Every 5 minutes, we fetch latest flight positions and "mail" them to Pub/Sub.
+### 3. BigQuery Transformation (SQL)
 
----
+```sql
+-- Silver: Clean and type
+SELECT 
+    SAFE_CAST(delay AS INT64) as delay_minutes,
+    DATE(ingestion_timestamp) as _partition_date
+FROM `project.bronze.flights`
 
-### Step 2: Data Waits (Pub/Sub Buffer)
-
-**What Pub/Sub does:**
-
-```
-Topic: flights
-├── Retention: 24 hours (configurable)
-├── Message format: JSON
-└── If subscriber fails: retries automatically
-
-Messages waiting:
-{
-  "flight": "AA123",
-  "origin": "KJFK", 
-  "destination": "KLAX",
-  "delay_minutes": 45,
-  "timestamp": "2024-01-15T10:30:00Z"
-}
+-- Gold: Aggregate by route
+SELECT 
+    route,
+    AVG(delay_minutes) as avg_delay,
+    COUNT(*) as flight_count
+FROM `project.silver.flights`
+GROUP BY route
 ```
 
----
-
-### Step 3: Data Processes (PyFlink)
-
-**File: `flink/jobs/anomaly_detector.py`**
+### Quiz 6.1: Transformation
 
 ```
-Pseudo-code:
-─────────────────────────────────────
-# Subscribe to flights topic
-stream = pubsub.subscribe("flights_consumer")
+Q: Why transform in multiple places?
 
-# For each flight, check rules:
-for flight in stream:
-    if flight.delay_minutes > 60:
-        # Found anomaly!
-        anomaly = {
-            "type": "DELAY",
-            "severity": "HIGH",
-            "flight": flight.callsign,
-            "route": f"{flight.origin}→{flight.destination}"
-        }
-        # Publish to anomalies topic
-        pubsub.publish(topic="anomalies", data=anomaly)
-```
+A: 
+- Producer: Reject bad data early (Pydantic)
+- Flink: Real-time detection (anomalies)
+- BigQuery: Batch aggregations (SQL)
 
-**What happens:** Real-time scanning for problems.
-
----
-
-### Step 4: Data Stores (GCS → BigQuery)
-
-```
-GCS (Bronze - Raw):
-gs://bucket/flights/bronze/2024-01-15/10:30:00.parquet
-    │
-    ▼ PySpark/Spark job transforms
-BigQuery (Silver - Cleaned):
-SELECT * FROM flights_silver WHERE delay_minutes > 0
-    │
-    ▼ Business aggregation  
-BigQuery (Gold - Ready):
-SELECT route, avg_delay, affected_packages
-FROM flights_gold
-    │
-    ▼
-Dashboard shows: "NYC→LAX route delayed 2h, 50 packages affected"
+Each has different purpose and scale!
 ```
 
 ---
 
-# Chapter 4: Component Deep Dive
+# Chapter 7: SERVE - Output
 
-## Section 4.1: Each Component Explained
-
-### Producer (Python)
-
-| | |
-|---|---|
-| **What** | Script that fetches from API |
-| **Analogy** | Mail carrier picking up letters |
-| **Our code** | `producer/open_sky_producer.py` |
-| **Runs** | Every 5 minutes (Cron or loop) |
-
----
-
-### Pub/Sub (Google Cloud)
-
-| | |
-|---|---|
-| **What** | Message queue service |
-| **Analogy** | Post office / Voicemail box |
-| **Topic** | Named stream (e.g., "flights") |
-| **Retention** | Up to 24 hours (free tier: 7 days) |
-
----
-
-### PyFlink (Processing)
-
-| | |
-|---|---|
-| **What** | Stream processing framework |
-| **Analogy** | Security guard scanning each person |
-| **Our code** | `flink/jobs/anomaly_detector.py` |
-| **Runs** | Continuous (streaming job) |
-
----
-
-### GCS (Storage)
-
-| | |
-|---|---|
-| **What** | Object storage (like S3) |
-| **Analogy** | Filing cabinet |
-| **Format** | Parquet (columnar, compressed) |
-| **Cost** | ~$0.01/GB/month |
-
----
-
-### BigQuery (Analytics)
-
-| | |
-|---|---|
-| **What** | SQL database for analytics |
-| **Analogy** | Report generator |
-| **Cost** | First 1TB/month free |
-| **Query** | Standard SQL |
-
----
-
-# Chapter 5: Hands-On Exercises
-
-## Exercise 1: Draw From Memory
-
-**Instructions:** Draw the complete pipeline without looking. Use boxes and arrows.
+## The Dashboard
 
 ```
-Checklist - Your drawing must have:
-─���────────────────────────────────────
-[] 3 APIs (OpenSky, Open-Meteo, Marinesia)
-[] 3 Producers (one for each API)
-[] Pub/Sub with 3 topics
-[] Flink processing
-[] GCS layer
-[] BigQuery layer
-[] Dashboard output
++============================================================+
+|                    DASHBOARD OUTPUT                      |
++============================================================+
 
-Time: 5 minutes
-Hints: None (challenge yourself!)
+  Three Questions the Dashboard Answers:
+
+  1. WHY does it matter?
+     "Flight delays at NYC airport affect 50 packages"
+
+  2. WHAT should we do?
+     "Reroute via Chicago, expected delay: 2 hours"
+
+  3. BUSINESS impact?
+     "$25K saved by proactive rerouting"
 ```
 
 ---
 
-## Exercise 2: Explain Like I'm 5
+# Chapter 8: ORCHESTRATION - Coordinating
 
-**Task:** Explain Pub/Sub to a 5-year-old.
+## The Missing Piece
 
-```
-Your explanation: _____________________________________________
-                 _____________________________________________
-
-The test: Can a 5-year-old understand it?
-
-Reference answer:
-"When you call mommy but she's busy, what happens?"
-"The phone rings and saves your message!"
-"That's Pub/Sub!"
-```
-
----
-
-## Exercise 3: Debug This
+> "The glue that holds the pipeline together"
 
 ```
-SCENARIO: No data reaches BigQuery, but Pub/Sub has messages.
++============================================================+
+|                    ORCHESTRATION                          |
++============================================================+
 
-Debugging checklist:
-───────────────────────────────────────
-□ 1. Is Flink subscribed to the RIGHT subscription?
-       (topic: flights  →  subscription: flights_consumer)
+  KESTRA: Workflow orchestrator
+  - Schedules: Every 5 min, daily, hourly
+  - Coordinates: Which job runs when
+  - Monitors: Success/failure tracking
 
-□ 2. Is Flink job actually RUNNING?
-       Check Dataproc console
-
-□ 3. Is Flink writing to correct GCS path?
-       Check bucket structure
-
-□ 4. Checkpoint enabled?
-       Without checkpoint = data may be lost on restart
-
-□ 5. Serialization error?
-       Check Flink logs for stack traces
+  Our Flows:
+  +-----------------------------------------+
+  | 01-ingest-flight-data.yml (every 5 min) |
+  | 02-ingest-weather-data.yml (daily)       |
+  | 03-detect-anomalies.yml (every 10 min)  |
+  | 04-transform-silver.yml (every 4 hours) |
+  | 05-batch-analytics.yml (daily)           |
+  +-----------------------------------------+
 ```
 
 ---
 
-## Exercise 4: Add a New Data Source
+# Chapter 9: The Complete Pipeline
+
+## Putting It All Together
 
 ```
-QUESTION: How would you add MarineTraffic API for more vessels?
++============================================================+
+|        COMPLETE PIPELINE ARCHITECTURE                     |
+|       (Draw this from memory!)                        |
++============================================================+
+
+   +-----------------------------------------------------------+
+   |                         GENERATE                             |
+   |   OpenSky API        Open-Meteo API        Marinesia API   |
+   |   (flights)         (weather)            (vessels)        |
+   +-----------------------+-------------------+-------------------+
+                           |                   |
+                           v                   v
+   +-----------------------------------------------------------+
+   |                         INGEST                             |
+   |   Python Producers --> Google Pub/Sub (buffer)             |
+   |   - open_sky_producer.py                                |
+   |   - weather_producer.py                               |
+   |   - marinesia_producer.py                              |
+   |                                                       |
+   |   Topics: flights, weather, vessels, anomalies            |
+   +-----------------------+-------------------------------+
+                           |
+                           v
+   +-----------------------------------------------------------+
+   |                    PROCESS (PyFlink)                      |
+   |   anomaly_detector.py --> data_enricher.py              |
+   |   Real-time: Detects delays, cancellations, anomalies     |
+   +-----------------------+-------------------------------+
+                           |
+                           v
+   +-----------------------------------------------------------+
+   |                         STORAGE                          |
+   |   gs://bucket/flights/bronze/ --> BigQuery silver --> gold |
+   |   gs://bucket/weather/bronze/  --> BigQuery silver --> gold|
+   |   gs://bucket/vessels/bronze/  --> BigQuery silver --> gold |
+   |                                                       |
+   |   Bronze (GCS - raw parquet)                          |
+   |   Silver (BigQuery - cleaned)                        |
+   |   Gold (BigQuery - business-ready)                   |
+   +-----------------------+-------------------------------+
+                           |
+                           v
+   +-----------------------------------------------------------+
+   |                    SERVE (Output)                       |
+   |   Streamlit Dashboard                                  |
+   |   - WHY it matters -> WHAT to do -> BUSINESS impact    |
+   +-----------------------+-------------------------------+
+                           |
+                           v
+   +-----------------------------------------------------------+
+   |                 ORCHESTRATE (Kestra)                   |
+   |    Schedules and coordinates all the above              |
+   +-----------------------------------------------------------+
+```
+
+### Data Flow Summary
+
+```
+Step 1: GENERATE   -> APIs send data (OpenSky, Open-Meteo, Marinesia)
+Step 2: INGEST    -> Producers fetch + publish to Pub/Sub
+Step 3: PROCESS   -> Flink detects anomalies in real-time
+Step 4: STORE    -> GCS (Bronze) -> BigQuery (Silver -> Gold)
+Step 5: SERVE     -> Dashboard shows actionable insights
+Step 6: ORCHESTRATE-> Kestra coordinates everything
+```
+
+---
+
+# Chapter 10: Hands-On Exercises
+
+## Exercise 1: Label Each Stage
+
+```
+For each component below, write which lifecycle stage it belongs to:
+=================================================================
+Component                             Stage
+=================================================================
+OpenSky API                            GENERATE
+Python producer                       INGEST
+Pub/Sub                               INGEST (buffer)
+Flink job                             TRANSFORM
+GCS (Bronze)                          STORAGE
+BigQuery (Silver)                    TRANSFORM + STORAGE
+Dashboard                            SERVE
+Kestra flow                          ORCHESTRATE
+```
+
+---
+
+## Exercise 2: ETL vs ELT
+
+```
+Q: Which pattern does our pipeline use?
+
+Our flow:
+1. Producer gets data from API
+2. Data goes to Pub/Sub (wait, no transform!)
+3. Flink processes
+4. Data goes to GCS (raw!)
+5. BigQuery transforms (inside database!)
+
+Answer: ELT
+
+Why not ETL?
+- Transform happens AFTER load
+- BigQuery has more power than our server
+- Can re-transform raw data anytime
+```
+
+---
+
+## Exercise 3: Debug This Scenario
+
+```
+SCENARIO: Dashboard shows no data, but API is working.
+
+Debug checklist:
+=================================================================
+[ ] Is the producer running?
+    Check: ps aux | grep producer
+
+[ ] Are messages in Pub/Sub?
+    Check: gcloud pubsub topics list
+
+[ ] Is Flink subscribed?
+    Check: Subscription name matches topic?
+
+[ ] Is Flink writing to correct path?
+    Check: GCS bucket structure
+
+[ ] BigQuery table exists?
+    Check: bq ls project.dataset
+
+What was the fix?
+Subscribe to correct subscription name!
+```
+
+---
+
+## Exercise 4: Add New API
+
+```
+Q: How would you add FlightAware API?
 
 Step-by-step:
-───────────────────────────────────────
-1. Create new producer
-   - fetch from MarineTraffic API
-   - validate with Pydantic
-   - publish to NEW topic: "vessels"
+=================================================================
+1. GENERATE: Get API key from FlightAware
+2. INGEST: Create producer/flight_aware_producer.py
+         - Fetch data
+         - Publish to NEW topic: "flight_aware"
+3. STORAGE: Add topic in Terraform
+4. PROCESS: Add to existing Flink or create new job
+5. SERVE: Add fields to BigQuery queries
+6. ORCHESTRATE: Add new Kestra flow
 
-2. Add Pub/Sub topic
-   - Topic: "vessels"
-   - Retention: 24h
-
-3. Add subscription  
-   - Subscription: "vessels_consumer"
-   
-4. Create new Flink job (or extend existing)
-   - Process vessel data
-   - Detect: stationary, speed change
-   
-5. Add BigQuery table
-   - vessels_bronze
-   - vessels_silver
-
-Everything? Or just parts?
-Answer: ALL OF THE ABOVE
+Answer: ALL stages!
 ```
 
 ---
 
-# Chapter 6: Key Takeaways
+# Chapter 11: Key Takeaways
 
-## One Sentence Each
+## One Sentence Per Stage
 
 ```
-PRODUCER:      "Mail carrier - fetches and delivers data"
-PUBSUB:        "Voicemail box - stores until ready"  
-FLINK:         "Security guard - checks for problems"
-GCS:           "Filing cabinet - stores everything"
-BIGQUERY:      "Report builder - creates insights"
-DASHBOARD:     "Dashboard - shows actionable info"
+GENERATE:    "Where data comes from"
+INGEST:      "How data gets in (with buffer for safety)"
+STORAGE:    "Raw -> Cleaned -> Business-ready"
+TRANSFORM:  "Changing data for use"
+SERVE:      "Making data useful to people"
+ORCHESTRATE: "Coordinating everything"
 ```
 
----
+## ETL vs ELT
+
+```
+ETL: Transform on YOUR server -> Then load (traditional)
+ELT: Load raw -> Transform in DATABASE (modern)
+
+Our choice: ELT because BigQuery is powerful + we can re-transform
+```
 
 ## The Pipeline in One Image
 
 ```
-API ──▶ Pub/Sub ──▶ Flink ──▶ GCS ──▶ BigQuery ──▶ You
-  │       (wait)    (check)   (store)   (analyze)  (learn)
-  │
-  └─ Every 5 min ──┬─ Real-time ──┴─ Historical ──┘
-                  │
-                  └─ Never lose data
+API --> Pub/Sub --> Flink --> GCS --> BigQuery --> Dashboard
+ |       (buffer)  (detect)  (store)   (analyze)   (learn)
+ |
+ +-- Every 5 min ---+-- Real-time --+-- On demand ---+
 ```
 
 ---
 
 # What's Next?
 
-Now that you understand the pipeline:
-
 1. **Run locally:** `python producer/open_sky_producer.py --dry_run`
-2. **Deploy to cloud:** Use Terraform (see SETUP_REQUIREMENTS.txt)
-3. **Modify:** Add your own anomaly detection rule
+2. **Deploy:** See SETUP_REQUIREMENTS.txt
+3. **Learn more:** Read "Fundamentals of Data Engineering" by Joe Reis & Matt Housley
 
 ---
 
-*This guide was created to help aspiring data engineers understand, not just deploy.*
+*Created following the Fundamentals of Data Engineering framework.*
