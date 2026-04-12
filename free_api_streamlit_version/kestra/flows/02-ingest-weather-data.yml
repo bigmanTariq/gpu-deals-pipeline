@@ -1,0 +1,112 @@
+id: supply-chain-ingest-weather-data
+namespace: supply.chain
+description: |
+  Ingest weather data from Open-Meteo API for major logistics hubs
+  Open-Meteo is free (no API key required)
+
+labels:
+  tier: batch
+  component: ingestion
+
+vars:
+  cities:
+    - name: Chicago
+      lat: 41.8781
+      lon: -87.6298
+    - name: NewYork
+      lat: 40.7128
+      lon: -74.0060
+    - name: LosAngeles
+      lat: 34.0522
+      lon: -118.2437
+    - name: London
+      lat: 51.5074
+      lon: -0.1278
+    - name: Tokyo
+      lat: 35.6762
+      lon: 139.6503
+    - name: Frankfurt
+      lat: 50.1109
+      lon: 8.6821
+    - name: Shanghai
+      lat: 31.2304
+      lon: 121.4737
+    - name: HongKong
+      lat: 22.3193
+      lon: 114.1694
+    - name: Singapore
+      lat: 1.3521
+      lon: 103.8198
+    - name: Dubai
+      lat: 25.2048
+      lon: 55.2708
+
+tasks:
+  - id: fetch-weather-history
+    type: io.kestra.plugin.scripts.python.Script
+    interpreter: python3
+    beforeCommands:
+      - pip install requests pandas pyarrow
+    script: |
+      import requests
+      import pandas as pd
+      from datetime import datetime, timedelta
+      from pathlib import Path
+      
+      output_dir = Path("{{ outputDir }}")
+      cities = {{ json(vars.cities) }}
+      
+      # Get last 7 days of weather data (free tier: historical)
+      end_date = datetime.now()
+      start_date = end_date - timedelta(days=7)
+      
+      all_weather = []
+      
+      for city in cities:
+          url = "https://archive-api.open-meteo.com/v1/archive"
+          params = {
+              "latitude": city["lat"],
+              "longitude": city["lon"],
+              "start_date": start_date.strftime("%Y-%m-%d"),
+              "end_date": end_date.strftime("%Y-%m-%d"),
+              "daily": [
+                  "temperature_2m_max", "temperature_2m_min", "temperature_2m_mean",
+                  "precipitation_sum", "rain_sum", "snowfall_sum",
+                  "wind_speed_10m_max", "wind_direction_10m_dominant",
+                  "weather_code", "sunrise", "sunset", "day_length"
+              ].join(","),
+              "timezone": "auto"
+          }
+          
+          try:
+              response = requests.get(url, params=params, timeout=30)
+              data = response.json()
+              
+              if "daily" in data:
+                  df = pd.DataFrame(data["daily"])
+                  df["city"] = city["name"]
+                  df["ingestion_timestamp"] = datetime.utcnow().isoformat()
+                  all_weather.append(df)
+                  print(f"Fetched {len(df)} days for {city['name']}")
+          except Exception as e:
+              print(f"Error fetching weather for {city['name']}: {e}")
+      
+      # Combine all weather data
+      if all_weather:
+          combined = pd.concat(all_weather, ignore_index=True)
+          output_file = output_dir / "weather_bronze.parquet"
+          combined.to_parquet(output_file, index=False)
+          print(f"Saved {len(combined)} weather records")
+      else:
+          pd.DataFrame().to_parquet(output_dir / "weather_bronze.parquet", index=False)
+
+  - id: upload-weather-to-gcs
+    type: io.kestra.plugin.gcs.GcsUpload
+    from: "{{ outputDir }}/weather_bronze.parquet"
+    to: gs://{{ secret("gcs_bucket") }}/weather/historical_date={{ secrets("date") }}/weather_bronze.parquet
+    contentType: application/parquet
+
+triggers:
+  - id: schedule-weather
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 6 * * *"  # Daily at 6 AM

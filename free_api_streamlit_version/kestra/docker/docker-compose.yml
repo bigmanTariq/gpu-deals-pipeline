@@ -1,0 +1,53 @@
+version: "3.8"
+
+services:
+  # Kestra orchestration server
+  kestra:
+    image: kestra/kestra:v0.17.0
+    container_name: supply-chain-kestra
+    environment:
+      KESTRA_SERVER_MODE: DEVELOPMENT
+      KESTRA_DB_TYPE: H2
+      KESTRA_DB_H2_URL: jdbc:h2:file:./kestra-db/kestra
+      KESTRA_PLUGIN_S3_FS_ACCESSKEY: minioadmin
+      KESTRA_PLUGIN_S3_FS_SECRETKEY: minioadmin
+      KESTRA_PLUGIN_S3_FS_ENDPOINT: http://minio:9000
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    volumes:
+      - "./kestra-db:/app/kestra-db"
+      - "../../spark:/opt/spark"
+      - "../../flink:/opt/flink"
+      - "../../dbt:/opt/dbt"
+      - "../../dashboard:/opt/dashboard"
+    depends_on:
+      - minio
+
+  # MinIO for S3-compatible storage (local artifact storage)
+  minio:
+    image: minio/minio:latest
+    container_name: supply-chain-minio
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    volumes:
+      - "./minio-data:/data"
+
+  # Localstack for AWS service emulation (optional - GCP works directly)
+  localstack:
+    image: localstack/localstack:latest
+    container_name: supply-chain-localstack
+    environment:
+      SERVICES: s3,logs
+      DEBUG: 1
+      DEFAULT_REGION: us-central1
+    ports:
+      - "4566:4566"
+    volumes:
+      - "./localstack:/var/lib/localstack"
+      - "/var/run/docker.sock:/var/run/docker.sock"

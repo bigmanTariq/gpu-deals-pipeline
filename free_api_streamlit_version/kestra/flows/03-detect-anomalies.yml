@@ -1,0 +1,145 @@
+id: supply-chain-detect-anomalies
+namespace: supply.chain
+description: |
+  Detect anomalies in flight data using sliding window analysis
+  Flags airports with unusual cancellation or delay rates
+
+labels:
+  tier: streaming
+  component: processing
+
+tasks:
+  - id: download-latest-flights
+    type: io.kestra.plugin.gcs.GcsDownload
+    from: gs://{{ secret("gcs_bucket") }}/flights/ingestion_date=*/flights_bronze*.parquet
+    to: "{{ outputDir }}/flights/"
+    pattern: "*.parquet"
+    overwrite: true
+
+  - id: detect-airport-anomalies
+    type: io.kestra.plugin.scripts.python.Script
+    interpreter: python3
+    beforeCommands:
+      - pip install pandas pyarrow numpy
+    script: |
+      import pandas as pd
+      import numpy as np
+      from datetime import datetime, timedelta
+      from pathlib import Path
+      
+      output_dir = Path("{{ outputDir }}")
+      
+      # Find all flight files
+      flight_files = list((output_dir / "flights").glob("*.parquet"))
+      
+      if not flight_files:
+          print("No flight files found")
+          pd.DataFrame().to_parquet(output_dir / "anomalies.parquet", index=False)
+      
+      # Load and combine all flights
+      dfs = []
+      for f in flight_files:
+          try:
+              df = pd.read_parquet(f)
+              dfs.append(df)
+          except Exception as e:
+              print(f"Error reading {f}: {e}")
+      
+      if not dfs:
+          pd.DataFrame().to_parquet(output_dir / "anomalies.parquet", index=False)
+      
+      all_flights = pd.concat(dfs, ignore_index=True)
+      
+      # Define major hub airports
+      major_hubs = ["KJFK", "KORD", "KLAX", "KATL", "KSFO", "EGLL", "LFPG", 
+                   "EHAM", "ZBAA", "RJTT", "OMDB", "VHHH", "WSSS"]
+      
+      # Calculate metrics per airport (sliding window)
+      anomalies = []
+      
+      # Group by departure airport
+      for airport, group in all_flights.groupby("departure_airport"):
+          if airport in major_hubs or pd.isna(airport):
+              continue
+          
+          total_flights = len(group)
+          cancelled = len(group[group.get("flight_status", "") == "cancelled"])
+          avg_delay = group["delay_minutes"].mean() if "delay_minutes" in group else 0
+          
+          # Anomaly detection thresholds
+          if total_flights > 10:
+              cancellation_rate = cancelled / total_flights
+              
+              # High cancellation anomaly
+              if cancellation_rate > 0.2:
+                  anomalies.append({
+                      "anomaly_id": f"cancel_{airport}_{datetime.utcnow().isoformat()}",
+                      "detection_timestamp": datetime.utcnow().isoformat(),
+                      "anomaly_type": "high_cancellation_rate",
+                      "severity": "critical" if cancellation_rate > 0.5 else "high",
+                      "city": airport,
+                      "airport_code": airport,
+                      "description": f"Cancellation rate {cancellation_rate*100:.1f}% exceeds 20% threshold",
+                      "metric_name": "cancellation_rate",
+                      "current_value": cancellation_rate,
+                      "threshold": 0.2,
+                      "deviation": cancellation_rate - 0.2,
+                      "window_minutes": 60,
+                      "flight_count": total_flights,
+                      "is_resolved": False
+                  })
+              
+              # High delay anomaly
+              if avg_delay > 60:
+                  anomalies.append({
+                      "anomaly_id": f"delay_{airport}_{datetime.utcnow().isoformat()}",
+                      "detection_timestamp": datetime.utcnow().isoformat(),
+                      "anomaly_type": "excessive_delay",
+                      "severity": "high" if avg_delay > 120 else "medium",
+                      "city": airport,
+                      "airport_code": airport,
+                      "description": f"Average delay {avg_delay:.0f} minutes exceeds 60 minute threshold",
+                      "metric_name": "avg_delay_minutes",
+                      "current_value": avg_delay,
+                      "threshold": 60,
+                      "deviation": avg_delay - 60,
+                      "window_minutes": 60,
+                      "flight_count": total_flights,
+                      "is_resolved": False
+                  })
+      
+      # Save anomalies
+      anomaly_df = pd.DataFrame(anomalies)
+      if not anomaly_df.empty:
+          anomaly_df.to_parquet(output_dir / "anomalies.parquet", index=False)
+          print(f"Detected {len(anomaly_df)} anomalies")
+      else:
+          pd.DataFrame().to_parquet(output_dir / "anomalies.parquet", index=False)
+
+  - id: upload-anomalies-to-bq
+    type: io.kestra.plugin.gcp.BigQueryInsert
+    projectId: {{ secret("gcp_project") }}
+    dataset: {{ secret("bq_dataset") }}
+    table: anomalies
+    data: "{{ outputDir }}/anomalies.parquet"
+
+  - id: check-severity
+    type: io.kestra.plugin.core.condition.If
+    condition: "{{ outputs.detect-airport-anomalies.vars.rowCount > 0 }}"
+    then:
+      - id: send-alert
+        type: io.kestra.plugin.notifications.slack.SlackTask
+        url: {{ secret("slack_webhook") }}
+        message: |
+          ⚠️ *Supply Chain Anomaly Detected*
+          
+          *Type:* High Cancellation Rate
+          *Location:* {{ outputs.detect-airport-anomalies.vars.airport }}
+          *Details:* {{ outputs.detect-airport-anomalies.vars.description }}
+          
+          <{{ secret("dashboard_url") }}|View Dashboard>
+
+triggers:
+  - id: schedule-anomaly-check
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/10 * * * *"  # Every 10 minutes

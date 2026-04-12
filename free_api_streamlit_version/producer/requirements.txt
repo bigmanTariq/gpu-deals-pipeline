@@ -1,0 +1,7 @@
+# Producer Dependencies
+# Install for local development and Cloud Function deployment
+google-cloud-pubsub>=2.18.0
+google-cloud-logging>=3.8.0
+google-auth>=2.22.0
+requests>=2.31.0
+pydantic>=2.5.0

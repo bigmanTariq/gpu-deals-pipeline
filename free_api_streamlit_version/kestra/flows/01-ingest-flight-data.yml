@@ -1,0 +1,73 @@
+id: supply-chain-ingest-flight-data
+namespace: supply.chain
+description: |
+  Ingest real-time flight data from OpenSky Network API
+  and store in GCS Bronze layer
+
+labels:
+  tier: streaming
+  component: ingestion
+
+tasks:
+  - id: fetch-flight-states
+    type: io.kestra.plugin.http.HttpTask
+    uri: https://opensky-network.org/api/states/all
+    method: GET
+    timeout: 60s
+    responseAsBytes: true
+    headers:
+      Accept: application/json
+    writeTo: "{{ outputDir }}/flight_states_raw.json"
+    
+  - id: parse-json
+    type: io.kestra.plugin.scripts.python.Script
+    interpreter: python3
+    beforeCommands:
+      - pip install pandas pyarrow json
+    script: |
+      import json
+      import pandas as pd
+      from datetime import datetime
+      from pathlib import Path
+      
+      output_dir = Path("{{ outputDir }}")
+      
+      # Read raw response
+      with open(output_dir / "flight_states_raw.json", "r") as f:
+          data = json.load(f)
+      
+      # Parse states data
+      if "states" in data and data["states"]:
+          df = pd.DataFrame(data["states"], columns=[
+              "icao24", "callsign", "origin_country", "time_position", 
+              "last_contact", "longitude", "latitude", "geo_altitude",
+              "on_ground", "velocity", "heading", "vertical_speed",
+              "departure_airport", "arrival_airport", "first_seen"
+          ])
+          
+          # Add ingestion timestamp
+          df["ingestion_timestamp"] = datetime.utcnow().isoformat()
+          df["time_position"] = pd.to_datetime(df["time_position"], unit="s", errors="coerce")
+          
+          # Filter for flights only (not on ground or have route info)
+          df = df[df["departure_airport"].notna() | df["arrival_airport"].notna()]
+          
+          # Save as parquet
+          output_file = output_dir / "flights_bronze.parquet"
+          df.to_parquet(output_file, index=False)
+          print(f"Saved {len(df)} flights to {output_file}")
+      else:
+          print("No flight data received")
+          # Create empty file
+          pd.DataFrame().to_parquet(output_dir / "flights_bronze.parquet", index=False)
+
+  - id: upload-to-gcs
+    type: io.kestra.plugin.gcs.GcsUpload
+    from: "{{ outputDir }}/flights_bronze.parquet"
+    to: gs://{{ secret("gcs_bucket") }}/flights/ingestion_date={{ secrets("date") }}/flights_bronze_{{ secrets("timestamp") }}.parquet
+    contentType: application/parquet
+
+triggers:
+  - id: schedule-ingestion
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "*/5 * * * *"  # Every 5 minutes

@@ -1,0 +1,103 @@
+id: supply-chain-batch-analytics
+namespace: supply.chain
+description: |
+  Batch analytics using Dataproc/Spark
+  - Historical pattern analysis
+  - Weather vs delay correlation
+  - Feature engineering for ML
+
+labels:
+  tier: batch
+  component: analytics
+
+tasks:
+  - id: run-weather-analysis
+    type: io.kestra.plugin.spark.dataproc.SparkSubmit
+    cluster: {{ var.dataproc_cluster }}
+    mainClass: com.supplychain.WeatherAnalyzer
+    applicationFile: gs://{{ secret("gcs_bucket") }}/spark/jobs/weather_analyzer.jar
+    args:
+      - --input=gs://{{ secret("gcs_bucket") }}/weather/
+      - --output=gs://{{ secret("gcs_bucket") }}/analytics/weather/
+      - --date={{ var.batch_date }}
+    sparkConfig:
+      spark.executor.memory: 4g
+      spark.executor.cores: 2
+      spark.executor.instances: 4
+
+  - id: run-delay-prediction
+    type: io.kestra.plugin.spark.dataproc.SparkSubmit
+    cluster: {{ var.dataproc_cluster }}
+    mainClass: com.supplychain.DelayPredictor
+    applicationFile: gs://{{ secret("gcs_bucket") }}/spark/jobs/delay_predictor.jar
+    args:
+      - --flights=gs://{{ secret("gcs_bucket") }}/flights/
+      - --weather=gs://{{ secret("gcs_bucket") }}/analytics/weather/
+      - --output=gs://{{ secret("gcs_bucket") }}/analytics/predictions/
+      - --model=gs://{{ secret("gcs_bucket") }}/ml/models/
+    sparkConfig:
+      spark.executor.memory: 8g
+      spark.executor.cores: 4
+      spark.executor.instances: 8
+
+  - id: compute-city-risk
+    type: io.kestra.plugin.scripts.python.Script
+    interpreter: python3
+    beforeCommands:
+      - pip install google-cloud-bigquery pandas pyarrow
+    script: |
+      from google.cloud import bigquery
+      import pandas as pd
+      from datetime import datetime, timedelta
+      
+      client = bigquery.Client(project="{{ secret('gcp_project') }}")
+      
+      # Query for city risk scores
+      query = """
+      SELECT 
+        origin_city as city,
+        COUNT(*) as total_flights,
+        AVG(departure_delay) as avg_delay,
+        COUNT(CASE WHEN departure_delay > 60 THEN 1 END) as delayed_flights,
+        COUNT(CASE WHEN flight_status = 'cancelled' THEN 1 END) as cancelled_flights
+      FROM {{ secret('bq_dataset') }}.flights_silver
+      WHERE DATE(processing_timestamp) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+      GROUP BY origin_city
+      """
+      
+      df = client.query(query).result().to_dataframe()
+      
+      # Calculate risk scores
+      df["on_time_rate"] = 1 - (df["delayed_flights"] / df["total_flights"])
+      df["risk_score"] = (
+          (df["delayed_flights"] / df["total_flights"]) * 50 +
+          (df["cancelled_flights"] / df["total_flights"]) * 30 +
+          (df["avg_delay"] / 120) * 20
+      ).clip(0, 100)
+      
+      df["risk_level"] = pd.cut(
+          df["risk_score"], 
+          bins=[0, 25, 50, 75, 100],
+          labels=["low", "medium", "high", "critical"]
+      )
+      df["risk_date"] = datetime.now().date()
+      df["processing_timestamp"] = datetime.utcnow().isoformat()
+      
+      # Save to BigQuery
+      df.to_gbq(
+          "{{ secret('bq_dataset') }}.city_risk_scores",
+          project_id="{{ secret('gcp_project') }}",
+          if_exists="append"
+      )
+      print(f"Updated risk scores for {len(df)} cities")
+
+  - id: update-dashboard
+    type: io.kestra.plugin.gcs.GcsUpload
+    from: "{{ outputDir }}/latest_metrics.json"
+    to: gs://{{ secret("gcs_bucket") }}/dashboard/latest_metrics.json"
+    contentType: application/json
+
+triggers:
+  - id: schedule-batch
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 2 * * *"  # Daily at 2 AM

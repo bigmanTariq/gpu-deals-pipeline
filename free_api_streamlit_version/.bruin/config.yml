@@ -1,0 +1,21 @@
+# Bruin MCP Configuration
+# This enables the MCP server for AI agents
+
+mcp:
+  enabled: true
+  
+# Define the MCP server settings
+servers:
+  bruin:
+    command: "bruin"
+    args: ["mcp"]
+    
+# For Claude Code, you can add to ~/.claude.json:
+# {
+#   "mcpServers": {
+#     "bruin": {
+#       "command": "bruin",
+#       "args": ["mcp"]
+#     }
+#   }
+# }

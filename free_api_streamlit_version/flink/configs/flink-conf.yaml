@@ -1,0 +1,64 @@
+# Flink Configuration for Supply Chain Pipeline
+
+# General
+jobmanager.memory.process.size: 2048m
+taskmanager.memory.process.size: 4096m
+taskmanager.numberOfTaskSlots: 4
+parallelism.default: 2
+
+# State Backend
+state.backend: filesystem
+state.checkpoints.dir: gs://supply-chain-checkpoints/flink/checkpoints
+state.savepoints.dir: gs://supply-chain-checkpoints/flink/savepoints
+
+# Checkpointing
+execution.checkpointing.interval: 30s
+execution.checkpointing.mode: exactly_once
+execution.checkpointing.min-pause: 10s
+execution.checkpointing.max-concurrent-checkpoints: 1
+execution.checkpointing.timeout: 1m
+execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+
+# RocksDB State Backend (for larger state)
+# state.backend: rocksdb
+# state.backend.incremental: true
+# taskmanager.memory.state-backend: 1024m
+
+# Table Configuration
+table.exec.resource.default-parallelism: 2
+table.exec.source.idle-timeout: 60s
+table.optimizer.join-reorder-enabled: true
+table.optimizer.agg-reorder-enabled: true
+
+# SQL Configuration
+sql-client.execution.result-mode: table
+sql-client.execution.max-rows: 10000
+
+# Streaming Configuration
+execution.runtime-mode: STREAMING
+streaming-time-characteristic: event-time
+streaming.parallelism.default: 2
+
+# Restart Strategy
+restart-strategy: exponential-delay
+restart-delay.initial: 1000ms
+restart-delay-max: 60000ms
+restart-backoff-multiplier: 2.0
+
+# Memory Settings
+taskmanager.memory.flink.managed: 2048m
+jobmanager.memory.heap.size: 1024m
+
+# Network
+taskmanager.network.memory.fraction: 0.1
+taskmanager.network.memory.min: 64mb
+taskmanager.network.memory.max: 512mb
+
+# GCS Connector
+fs.gs.impl: com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem
+fs.gs.auth.service.account.enable: true
+google.cloud.auth.service.account.jsonKeyfile: ""
+
+# Metrics
+metrics.reporter.slf4j.class: org.apache.flink.metrics.slf4j.Slf4jReporter
+metrics.reporter.slf4j.interval: 60 SECONDS

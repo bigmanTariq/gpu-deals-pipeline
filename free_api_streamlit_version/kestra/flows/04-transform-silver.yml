@@ -1,0 +1,169 @@
+id: supply-chain-transform-silver
+namespace: supply.chain
+description: |
+  Transform Bronze layer data to Silver layer
+  - Clean and enrich flight data
+  - Join with airport metadata
+  - Add derived metrics
+
+labels:
+  tier: batch
+  component: transformation
+
+tasks:
+  - id: download-bronze-flights
+    type: io.kestra.plugin.gcs.GcsDownload
+    from: gs://{{ secret("gcs_bucket") }}/flights/
+    to: "{{ outputDir }}/bronze/"
+    pattern: "*.parquet"
+
+  - id: transform-flights-silver
+    type: io.kestra.plugin.scripts.python.Script
+    interpreter: python3
+    beforeCommands:
+      - pip install pandas pyarrow
+    script: |
+      import pandas as pd
+      from datetime import datetime
+      from pathlib import Path
+      
+      output_dir = Path("{{ outputDir }}")
+      bronze_dir = Path("{{ outputDir }}/bronze")
+      
+      # Find bronze files
+      bronze_files = list(bronze_dir.glob("flights_bronze*.parquet"))
+      
+      if not bronze_files:
+          print("No Bronze files found")
+          pd.DataFrame().to_parquet(output_dir / "flights_silver.parquet", index=False)
+      
+      # Load bronze data
+      dfs = []
+      for f in bronze_files:
+          df = pd.read_parquet(f)
+          dfs.append(df)
+      
+      flights = pd.concat(dfs, ignore_index=True)
+      
+      # Airport metadata for enrichment
+      airport_lookup = {
+          "KJFK": {"city": "New York", "country": "USA"},
+          "KORD": {"city": "Chicago", "country": "USA"},
+          "KLAX": {"city": "Los Angeles", "country": "USA"},
+          "KATL": {"city": "Atlanta", "country": "USA"},
+          "KSFO": {"city": "San Francisco", "country": "USA"},
+          "EGLL": {"city": "London", "country": "UK"},
+          "LFPG": {"city": "Paris", "country": "France"},
+          "EHAM": {"city": "Amsterdam", "country": "Netherlands"},
+          "ZBAA": {"city": "Beijing", "country": "China"},
+          "RJTT": {"city": "Tokyo", "country": "Japan"},
+          "OMDB": {"city": "Dubai", "country": "UAE"},
+          "VHHH": {"city": "Hong Kong", "country": "China"},
+          "WSSS": {"city": "Singapore", "country": "Singapore"},
+      }
+      
+      # Enrich with city/country info
+      def enrich_airport(code):
+          return airport_lookup.get(code, {"city": "Unknown", "country": "Unknown"})
+      
+      # Apply enrichment
+      flights["origin_city"] = flights["departure_airport"].apply(
+          lambda x: enrich_airport(x).get("city", "Unknown")
+      )
+      flights["origin_country"] = flights["departure_airport"].apply(
+          lambda x: enrich_airport(x).get("country", "Unknown")
+      )
+      flights["destination_city"] = flights["arrival_airport"].apply(
+          lambda x: enrich_airport(x).get("city", "Unknown")
+      )
+      flights["destination_country"] = flights["arrival_airport"].apply(
+          lambda x: enrich_airport(x).get("country", "Unknown")
+      )
+      
+      # Add derived metrics
+      flights["flight_id"] = flights["icao24"] + "_" + flights["departure_airport"].fillna("")
+      flights["departure_delay"] = flights["delay_minutes"].fillna(0)
+      flights["arrival_delay"] = flights["delay_minutes"].fillna(0)  # Simplified
+      flights["processing_date"] = datetime.now().strftime("%Y-%m-%d")
+      flights["processing_timestamp"] = datetime.utcnow().isoformat()
+      
+      # Select silver columns
+      silver_cols = [
+          "flight_id", "icao24", "callsign", 
+          "origin_city", "departure_airport", "origin_country",
+          "destination_city", "arrival_airport", "destination_country",
+          "departure_delay", "arrival_delay", "flight_status",
+          "processing_date", "processing_timestamp"
+      ]
+      
+      silver = flights[[c for c in silver_cols if c in flights.columns]]
+      silver.to_parquet(output_dir / "flights_silver.parquet", index=False)
+      print(f"Transformed {len(silver)} flights to Silver")
+
+  - id: transform-weather-silver
+    type: io.kestra.plugin.scripts.python.Script
+    interpreter: python3
+    beforeCommands:
+      - pip install pandas pyarrow
+    script: |
+      import pandas as pd
+      from datetime import datetime
+      from pathlib import Path
+      
+      output_dir = Path("{{ outputDir }}")
+      
+      # Check for weather bronze data
+      weather_file = Path("{{ outputDir }}/bronze/weather_bronze.parquet")
+      if weather_file.exists():
+          df = pd.read_parquet(weather_file)
+          
+          # Categorize weather
+          def categorize_weather(row):
+              if row.get("snowfall_sum", 0) > 0:
+                  return "snow"
+              elif row.get("rain_sum", 0) > 0:
+                  return "rain"
+              elif row.get("weather_code", 0) > 50:
+                  return "fog"
+              else:
+                  return "clear"
+          
+          def get_severity(row):
+              wind = row.get("wind_speed_10m_max", 0)
+              precip = row.get("precipitation_sum", 0)
+              if wind > 20 or precip > 50:
+                  return "high"
+              elif wind > 10 or precip > 20:
+                  return "medium"
+              else:
+                  return "low"
+          
+          df["weather_type"] = df.apply(categorize_weather, axis=1)
+          df["severity"] = df.apply(get_severity, axis=1)
+          df["weather_id"] = df["city"] + "_" + (df.get("time", pd.Timestamp.now())).astype(str)
+          df["weather_date"] = pd.to_datetime(df.get("time", datetime.now())).dt.date
+          df["processing_timestamp"] = datetime.utcnow().isoformat()
+          
+          df.to_parquet(output_dir / "weather_silver.parquet", index=False)
+          print(f"Transformed {len(df)} weather records to Silver")
+      else:
+          pd.DataFrame().to_parquet(output_dir / "weather_silver.parquet", index=False)
+
+  - id: upload-flights-silver
+    type: io.kestra.plugin.gcp.BigQueryInsert
+    projectId: {{ secret("gcp_project") }}
+    dataset: {{ secret("bq_dataset") }}
+    table: flights_silver
+    data: "{{ outputDir }}/flights_silver.parquet"
+
+  - id: upload-weather-silver
+    type: io.kestra.plugin.gcp.BigQueryInsert
+    projectId: {{ secret("gcp_project") }}
+    dataset: {{ secret("bq_dataset") }}
+    table: weather_silver
+    data: "{{ outputDir }}/weather_silver.parquet"
+
+triggers:
+  - id: schedule-silver-transform
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 */4 * * *"  # Every 4 hours
